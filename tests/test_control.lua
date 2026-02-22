@@ -413,6 +413,96 @@ run_test("response contains tick field", function(env)
     assert_contains(response, '"tick":', "Response should contain tick field")
 end)
 
+run_test("response contains player_index field", function(env)
+    env.call_command("agent", "walk direction=north")
+    local files = env.get_files()
+    local response = files["agent-response.txt"]
+    assert_contains(response, '"player_index":', "Response should contain player_index field")
+end)
+
+print("\nPlayer Resolution:")
+run_test("omitting player defaults to player 1", function(env)
+    env.call_command("agent", "walk direction=north")
+    local files = env.get_files()
+    local response = files["agent-response.txt"]
+    assert_contains(response, "ok", "Walk without player= should succeed")
+    assert_contains(response, '"player_index":1', "Should default to player 1")
+end)
+
+run_test("player=1 prefix targets player 1", function(env)
+    env.call_command("agent", "player=1 walk direction=north")
+    local files = env.get_files()
+    local response = files["agent-response.txt"]
+    assert_contains(response, "ok", "Walk with player=1 prefix should succeed")
+    assert_contains(response, '"player_index":1', "Should target player 1")
+end)
+
+run_test("player=2 prefix targets player 2", function(env)
+    env.add_player({index = 2, name = "Player2"})
+    env.call_command("agent", "player=2 walk direction=south")
+    local files = env.get_files()
+    local response = files["agent-response.txt"]
+    assert_contains(response, "ok", "Walk with player=2 prefix should succeed")
+    assert_contains(response, '"player_index":2', "Should target player 2")
+end)
+
+run_test("player= in args position also works", function(env)
+    env.call_command("agent", "walk player=1,direction=east")
+    local files = env.get_files()
+    local response = files["agent-response.txt"]
+    assert_contains(response, "ok", "Walk with player= in args should succeed")
+end)
+
+run_test("invalid player returns error", function(env)
+    env.call_command("agent", "player=99 walk direction=north")
+    local files = env.get_files()
+    local response = files["agent-response.txt"]
+    assert_contains(response, "error", "Invalid player should return error")
+    assert_contains(response, "Player not found", "Should say player not found")
+end)
+
+print("\nPer-Player State:")
+run_test("walking directions are isolated per player", function(env)
+    env.add_player({index = 2, name = "Player2"})
+    env.call_command("agent", "player=1 walk direction=north")
+    env.call_command("agent", "player=2 walk direction=south")
+    -- Player 1 should be walking north
+    local player1 = game.get_player(1)
+    assert_eq(player1.walking_state.direction, defines.direction.north, "Player 1 should walk north")
+    -- Player 2 should be walking south
+    local player2 = game.get_player(2)
+    assert_eq(player2.walking_state.direction, defines.direction.south, "Player 2 should walk south")
+end)
+
+run_test("stop only affects targeted player", function(env)
+    env.add_player({index = 2, name = "Player2"})
+    env.call_command("agent", "player=1 walk direction=north")
+    env.call_command("agent", "player=2 walk direction=south")
+    env.call_command("agent", "player=2 stop")
+    -- Player 1 should still be walking
+    local player1 = game.get_player(1)
+    assert_true(player1.walking_state.walking, "Player 1 should still be walking")
+    -- Player 2 should be stopped
+    local player2 = game.get_player(2)
+    assert_false(player2.walking_state.walking, "Player 2 should be stopped")
+end)
+
+print("\nGame State Format:")
+run_test("game state uses players map key", function(env)
+    -- Issue a command to seed player 1 state, then run 60 ticks
+    env.call_command("agent", "walk direction=north")
+    local handlers = env.get_handlers()
+    local tick_handler = handlers[defines.events.on_tick]
+    for i = 1, 60 do
+        tick_handler({tick = i})
+    end
+    local files = env.get_files()
+    local state = files["agent-gamestate.json"]
+    assert_not_nil(state, "Game state should be written")
+    assert_contains(state, '"players":', "Game state should use 'players' map key")
+    assert_contains(state, '"1":', "Game state should include player 1 entry")
+end)
+
 -- Print summary
 print("\n=== Test Summary ===")
 print(string.format("Passed: %d", tests.passed))

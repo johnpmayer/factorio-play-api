@@ -8,8 +8,7 @@ local RESPONSE_FILE = "agent-response.txt"
 -- State tracking
 local agent_state = {
     last_command_id = 0,
-    walking_direction = nil,
-    mining_target = nil,
+    players = {},           -- keyed by player_index; each holds per-player mutable state
     pending_responses = {},
     tick_counter = 0
 }
@@ -65,9 +64,23 @@ local function parse_args(arg_string)
     return args
 end
 
--- Helper: Get player (assumes single player or first player)
-local function get_player()
-    return game.get_player(1)
+-- Helper: Get or initialize per-player state
+local function get_player_state(player_index)
+    if not agent_state.players[player_index] then
+        agent_state.players[player_index] = {
+            walking_direction = nil,
+            mining_target = nil,
+        }
+    end
+    return agent_state.players[player_index]
+end
+
+-- PlayerContext: command handlers receive this as 'self' to access self.player and self.pstate
+local PlayerContext = {}
+PlayerContext.__index = PlayerContext
+
+function PlayerContext.new(player, pstate)
+    return setmetatable({player = player, pstate = pstate}, PlayerContext)
 end
 
 -- Safely read a field from a Factorio LuaObject; returns default when the key doesn't exist.
@@ -82,13 +95,14 @@ local function get_crafting_queue_size(player)
 end
 
 -- Helper: Add response
-local function add_response(cmd_id, status, message, data)
+local function add_response(cmd_id, status, message, data, player_index)
     table.insert(agent_state.pending_responses, {
         id = cmd_id,
         status = status,
         message = message,
         data = data,
-        tick = game.tick
+        tick = game.tick,
+        player_index = player_index
     })
 end
 
@@ -132,17 +146,16 @@ end
 local cmd_handlers = {}
 
 -- Movement: walk direction=north|south|east|west|stop [distance=N]
-function cmd_handlers.walk(args)
-    local player = get_player()
-    if not player or not player.character then
+function cmd_handlers.walk(self, args)
+    if not self.player or not self.player.character then
         return false, "No player character"
     end
 
     local direction = args.direction or args[1]
 
     if direction == "stop" then
-        agent_state.walking_direction = nil
-        player.walking_state = {walking = false}
+        self.pstate.walking_direction = nil
+        self.player.walking_state = {walking = false}
         return true, "Stopped walking"
     end
 
@@ -150,27 +163,25 @@ function cmd_handlers.walk(args)
         return false, "Invalid direction: " .. tostring(direction)
     end
 
-    agent_state.walking_direction = direction
-    player.walking_state = {walking = true, direction = DIRECTIONS[direction]}
+    self.pstate.walking_direction = direction
+    self.player.walking_state = {walking = true, direction = DIRECTIONS[direction]}
     return true, "Walking " .. direction
 end
 
 -- Stop all actions
-function cmd_handlers.stop(args)
-    local player = get_player()
-    if player and player.character then
-        agent_state.walking_direction = nil
-        agent_state.mining_target = nil
-        player.walking_state = {walking = false}
-        player.mining_state = {mining = false}
+function cmd_handlers.stop(self, args)
+    if self.player and self.player.character then
+        self.pstate.walking_direction = nil
+        self.pstate.mining_target = nil
+        self.player.walking_state = {walking = false}
+        self.player.mining_state = {mining = false}
     end
     return true, "Stopped all actions"
 end
 
 -- Mine at position: mine x=N y=N
-function cmd_handlers.mine(args)
-    local player = get_player()
-    if not player or not player.character then
+function cmd_handlers.mine(self, args)
+    if not self.player or not self.player.character then
         return false, "No player character"
     end
 
@@ -182,16 +193,16 @@ function cmd_handlers.mine(args)
     end
 
     local position = {x = tonumber(x), y = tonumber(y)}
-    local entities = player.surface.find_entities_filtered{
+    local entities = self.player.surface.find_entities_filtered{
         position = position,
         radius = 0.5
     }
 
     if #entities > 0 then
         local entity = entities[1]
-        if player.can_reach_entity(entity) then
-            player.mining_state = {mining = true, position = position}
-            agent_state.mining_target = position
+        if self.player.can_reach_entity(entity) then
+            self.player.mining_state = {mining = true, position = position}
+            self.pstate.mining_target = position
             return true, "Mining at " .. x .. "," .. y, {entity = entity.name}
         else
             return false, "Cannot reach entity at " .. x .. "," .. y
@@ -199,15 +210,15 @@ function cmd_handlers.mine(args)
     end
 
     -- Try mining resource
-    local resources = player.surface.find_entities_filtered{
+    local resources = self.player.surface.find_entities_filtered{
         position = position,
         radius = 1,
         type = "resource"
     }
 
     if #resources > 0 then
-        player.mining_state = {mining = true, position = resources[1].position}
-        agent_state.mining_target = resources[1].position
+        self.player.mining_state = {mining = true, position = resources[1].position}
+        self.pstate.mining_target = resources[1].position
         return true, "Mining resource at " .. x .. "," .. y, {resource = resources[1].name}
     end
 
@@ -215,9 +226,8 @@ function cmd_handlers.mine(args)
 end
 
 -- Build/place entity: build name=entity-name x=N y=N [direction=north]
-function cmd_handlers.build(args)
-    local player = get_player()
-    if not player or not player.character then
+function cmd_handlers.build(self, args)
+    if not self.player or not self.player.character then
         return false, "No player character"
     end
 
@@ -231,7 +241,7 @@ function cmd_handlers.build(args)
     end
 
     -- Check if player has the item
-    local inventory = player.get_main_inventory()
+    local inventory = self.player.get_main_inventory()
     if not inventory then
         return false, "No inventory"
     end
@@ -247,18 +257,18 @@ function cmd_handlers.build(args)
     local position = {x = x, y = y}
 
     -- Check if we can place
-    if player.surface.can_place_entity{
+    if self.player.surface.can_place_entity{
         name = name,
         position = position,
         direction = direction,
-        force = player.force
+        force = self.player.force
     } then
-        local entity = player.surface.create_entity{
+        local entity = self.player.surface.create_entity{
             name = name,
             position = position,
             direction = direction,
-            force = player.force,
-            player = player
+            force = self.player.force,
+            player = self.player
         }
 
         if entity then
@@ -271,9 +281,8 @@ function cmd_handlers.build(args)
 end
 
 -- Craft items: craft name=item-name [count=N]
-function cmd_handlers.craft(args)
-    local player = get_player()
-    if not player then
+function cmd_handlers.craft(self, args)
+    if not self.player then
         return false, "No player"
     end
 
@@ -284,7 +293,7 @@ function cmd_handlers.craft(args)
         return false, "Missing item name"
     end
 
-    local crafted = player.begin_crafting{recipe = name, count = count}
+    local crafted = self.player.begin_crafting{recipe = name, count = count}
 
     if crafted > 0 then
         return true, "Crafting " .. crafted .. "x " .. name
@@ -294,9 +303,8 @@ function cmd_handlers.craft(args)
 end
 
 -- Research technology: research name=tech-name
-function cmd_handlers.research(args)
-    local player = get_player()
-    if not player then
+function cmd_handlers.research(self, args)
+    if not self.player then
         return false, "No player"
     end
 
@@ -306,7 +314,7 @@ function cmd_handlers.research(args)
         return false, "Missing technology name"
     end
 
-    local tech = player.force.technologies[name]
+    local tech = self.player.force.technologies[name]
     if not tech then
         return false, "Unknown technology: " .. name
     end
@@ -315,19 +323,18 @@ function cmd_handlers.research(args)
         return false, "Technology already researched: " .. name
     end
 
-    player.force.research_queue_enabled = true
-    player.force.add_research(name)
+    self.player.force.research_queue_enabled = true
+    self.player.force.add_research(name)
     return true, "Added " .. name .. " to research queue"
 end
 
 -- Get inventory contents: inventory
-function cmd_handlers.inventory(args)
-    local player = get_player()
-    if not player or not player.character then
+function cmd_handlers.inventory(self, args)
+    if not self.player or not self.player.character then
         return false, "No player character"
     end
 
-    local inventory = player.get_main_inventory()
+    local inventory = self.player.get_main_inventory()
     if not inventory then
         return false, "No inventory"
     end
@@ -337,9 +344,8 @@ function cmd_handlers.inventory(args)
 end
 
 -- Pick up items: pickup x=N y=N
-function cmd_handlers.pickup(args)
-    local player = get_player()
-    if not player or not player.character then
+function cmd_handlers.pickup(self, args)
+    if not self.player or not self.player.character then
         return false, "No player character"
     end
 
@@ -350,7 +356,7 @@ function cmd_handlers.pickup(args)
         return false, "Missing x or y coordinate"
     end
 
-    local items = player.surface.find_entities_filtered{
+    local items = self.player.surface.find_entities_filtered{
         position = {x = x, y = y},
         radius = 2,
         type = "item-entity"
@@ -358,8 +364,8 @@ function cmd_handlers.pickup(args)
 
     local picked = 0
     for _, item in pairs(items) do
-        if player.can_reach_entity(item) then
-            local inserted = player.insert(item.stack)
+        if self.player.can_reach_entity(item) then
+            local inserted = self.player.insert(item.stack)
             if inserted > 0 then
                 item.destroy()
                 picked = picked + 1
@@ -371,9 +377,8 @@ function cmd_handlers.pickup(args)
 end
 
 -- Put items into entity: put x=N y=N item=name [count=N]
-function cmd_handlers.put(args)
-    local player = get_player()
-    if not player or not player.character then
+function cmd_handlers.put(self, args)
+    if not self.player or not self.player.character then
         return false, "No player character"
     end
 
@@ -386,7 +391,7 @@ function cmd_handlers.put(args)
         return false, "Missing x, y, or item"
     end
 
-    local entities = player.surface.find_entities_filtered{
+    local entities = self.player.surface.find_entities_filtered{
         position = {x = x, y = y},
         radius = 0.5
     }
@@ -401,7 +406,7 @@ function cmd_handlers.put(args)
                        entity.get_fuel_inventory()
 
             if inv then
-                local player_inv = player.get_main_inventory()
+                local player_inv = self.player.get_main_inventory()
                 local available = player_inv.get_item_count(item)
                 local to_transfer = math.min(count, available)
 
@@ -420,9 +425,8 @@ function cmd_handlers.put(args)
 end
 
 -- Take items from entity: take x=N y=N [item=name] [count=N]
-function cmd_handlers.take(args)
-    local player = get_player()
-    if not player or not player.character then
+function cmd_handlers.take(self, args)
+    if not self.player or not self.player.character then
         return false, "No player character"
     end
 
@@ -435,7 +439,7 @@ function cmd_handlers.take(args)
         return false, "Missing x or y coordinate"
     end
 
-    local entities = player.surface.find_entities_filtered{
+    local entities = self.player.surface.find_entities_filtered{
         position = {x = x, y = y},
         radius = 0.5
     }
@@ -454,7 +458,7 @@ function cmd_handlers.take(args)
                 for item_name, item_count in pairs(contents) do
                     if not item or item_name == item then
                         local to_take = math.min(item_count, count - taken_total)
-                        local inserted = player.insert{name = item_name, count = to_take}
+                        local inserted = self.player.insert{name = item_name, count = to_take}
                         if inserted > 0 then
                             inv.remove{name = item_name, count = inserted}
                             taken_total = taken_total + inserted
@@ -469,9 +473,8 @@ function cmd_handlers.take(args)
 end
 
 -- Rotate entity: rotate x=N y=N [reverse=true]
-function cmd_handlers.rotate(args)
-    local player = get_player()
-    if not player then
+function cmd_handlers.rotate(self, args)
+    if not self.player then
         return false, "No player"
     end
 
@@ -483,7 +486,7 @@ function cmd_handlers.rotate(args)
         return false, "Missing x or y coordinate"
     end
 
-    local entities = player.surface.find_entities_filtered{
+    local entities = self.player.surface.find_entities_filtered{
         position = {x = x, y = y},
         radius = 0.5
     }
@@ -503,9 +506,8 @@ function cmd_handlers.rotate(args)
 end
 
 -- Deconstruct/remove entity: deconstruct x=N y=N
-function cmd_handlers.deconstruct(args)
-    local player = get_player()
-    if not player or not player.character then
+function cmd_handlers.deconstruct(self, args)
+    if not self.player or not self.player.character then
         return false, "No player character"
     end
 
@@ -516,15 +518,15 @@ function cmd_handlers.deconstruct(args)
         return false, "Missing x or y coordinate"
     end
 
-    local entities = player.surface.find_entities_filtered{
+    local entities = self.player.surface.find_entities_filtered{
         position = {x = x, y = y},
         radius = 0.5,
-        force = player.force
+        force = self.player.force
     }
 
     for _, entity in pairs(entities) do
         if entity.name ~= "character" then
-            entity.order_deconstruction(player.force, player)
+            entity.order_deconstruction(self.player.force, self.player)
             return true, "Marked " .. entity.name .. " for deconstruction"
         end
     end
@@ -533,9 +535,8 @@ function cmd_handlers.deconstruct(args)
 end
 
 -- Connect circuit wire: connect_wire x1=N y1=N x2=N y2=N [wire=red|green]
-function cmd_handlers.connect_wire(args)
-    local player = get_player()
-    if not player then
+function cmd_handlers.connect_wire(self, args)
+    if not self.player then
         return false, "No player"
     end
 
@@ -551,8 +552,8 @@ function cmd_handlers.connect_wire(args)
 
     local wire = wire_type == "green" and defines.wire_type.green or defines.wire_type.red
 
-    local e1 = player.surface.find_entities_filtered{position = {x = x1, y = y1}, radius = 0.5}
-    local e2 = player.surface.find_entities_filtered{position = {x = x2, y = y2}, radius = 0.5}
+    local e1 = self.player.surface.find_entities_filtered{position = {x = x1, y = y1}, radius = 0.5}
+    local e2 = self.player.surface.find_entities_filtered{position = {x = x2, y = y2}, radius = 0.5}
 
     if #e1 > 0 and #e2 > 0 then
         e1[1].connect_neighbour{wire = wire, target_entity = e2[1]}
@@ -563,9 +564,8 @@ function cmd_handlers.connect_wire(args)
 end
 
 -- Set recipe for assembler: recipe x=N y=N name=recipe-name
-function cmd_handlers.recipe(args)
-    local player = get_player()
-    if not player then
+function cmd_handlers.recipe(self, args)
+    if not self.player then
         return false, "No player"
     end
 
@@ -577,7 +577,7 @@ function cmd_handlers.recipe(args)
         return false, "Missing x, y, or recipe name"
     end
 
-    local entities = player.surface.find_entities_filtered{
+    local entities = self.player.surface.find_entities_filtered{
         position = {x = x, y = y},
         radius = 0.5,
         type = {"assembling-machine", "furnace", "chemical-plant"}
@@ -596,9 +596,8 @@ function cmd_handlers.recipe(args)
 end
 
 -- Copy settings: copy_settings from_x=N from_y=N to_x=N to_y=N
-function cmd_handlers.copy_settings(args)
-    local player = get_player()
-    if not player then
+function cmd_handlers.copy_settings(self, args)
+    if not self.player then
         return false, "No player"
     end
 
@@ -611,8 +610,8 @@ function cmd_handlers.copy_settings(args)
         return false, "Missing coordinates"
     end
 
-    local from = player.surface.find_entities_filtered{position = {x = from_x, y = from_y}, radius = 0.5}
-    local to = player.surface.find_entities_filtered{position = {x = to_x, y = to_y}, radius = 0.5}
+    local from = self.player.surface.find_entities_filtered{position = {x = from_x, y = from_y}, radius = 0.5}
+    local to = self.player.surface.find_entities_filtered{position = {x = to_x, y = to_y}, radius = 0.5}
 
     if #from > 0 and #to > 0 then
         to[1].copy_settings(from[1])
@@ -623,9 +622,8 @@ function cmd_handlers.copy_settings(args)
 end
 
 -- Launch rocket: launch x=N y=N
-function cmd_handlers.launch(args)
-    local player = get_player()
-    if not player then
+function cmd_handlers.launch(self, args)
+    if not self.player then
         return false, "No player"
     end
 
@@ -636,7 +634,7 @@ function cmd_handlers.launch(args)
         return false, "Missing x or y coordinate"
     end
 
-    local silos = player.surface.find_entities_filtered{
+    local silos = self.player.surface.find_entities_filtered{
         position = {x = x, y = y},
         radius = 5,
         name = "rocket-silo"
@@ -653,16 +651,15 @@ function cmd_handlers.launch(args)
 end
 
 -- Scan area: scan [radius=N]
-function cmd_handlers.scan(args)
-    local player = get_player()
-    if not player or not player.character then
+function cmd_handlers.scan(self, args)
+    if not self.player or not self.player.character then
         return false, "No player character"
     end
 
     local radius = tonumber(args.radius or args[1]) or 20
-    local pos = player.position
+    local pos = self.player.position
 
-    local entities = player.surface.find_entities_filtered{
+    local entities = self.player.surface.find_entities_filtered{
         area = {{pos.x - radius, pos.y - radius}, {pos.x + radius, pos.y + radius}}
     }
 
@@ -685,15 +682,14 @@ function cmd_handlers.scan(args)
 end
 
 -- Find resources: find_resources [type=iron-ore] [radius=N]
-function cmd_handlers.find_resources(args)
-    local player = get_player()
-    if not player or not player.character then
+function cmd_handlers.find_resources(self, args)
+    if not self.player or not self.player.character then
         return false, "No player character"
     end
 
     local resource_type = args.type or args[1]
     local radius = tonumber(args.radius or args[2]) or 50
-    local pos = player.position
+    local pos = self.player.position
 
     local filter = {
         area = {{pos.x - radius, pos.y - radius}, {pos.x + radius, pos.y + radius}},
@@ -704,7 +700,7 @@ function cmd_handlers.find_resources(args)
         filter.name = resource_type
     end
 
-    local resources = player.surface.find_entities_filtered(filter)
+    local resources = self.player.surface.find_entities_filtered(filter)
 
     -- Group by type and find cluster centers
     local clusters = {}
@@ -738,13 +734,12 @@ function cmd_handlers.find_resources(args)
 end
 
 -- Get player status: status
-function cmd_handlers.status(args)
-    local player = get_player()
-    if not player then
+function cmd_handlers.status(self, args)
+    if not self.player then
         return false, "No player"
     end
 
-    local character = player.character
+    local character = self.player.character
     local data = {
         position = character and {
             x = math.floor(character.position.x * 10) / 10,
@@ -752,29 +747,28 @@ function cmd_handlers.status(args)
         } or nil,
         health = character and character.health or 0,
         max_health = character and get_field(character.prototype, "max_health", 0) or 0,
-        mining = agent_state.mining_target ~= nil,
-        walking = agent_state.walking_direction ~= nil,
-        walking_direction = agent_state.walking_direction,
-        crafting_queue_size = get_crafting_queue_size(player),
+        mining = self.pstate.mining_target ~= nil,
+        walking = self.pstate.walking_direction ~= nil,
+        walking_direction = self.pstate.walking_direction,
+        crafting_queue_size = get_crafting_queue_size(self.player),
         game_tick = game.tick,
-        daytime = player.surface.daytime,
-        pollution = character and player.surface.get_pollution(character.position) or 0
+        daytime = self.player.surface.daytime,
+        pollution = character and self.player.surface.get_pollution(character.position) or 0
     }
 
     return true, "Status retrieved", data
 end
 
 -- Get recipes: recipes [filter=string]
-function cmd_handlers.recipes(args)
-    local player = get_player()
-    if not player then
+function cmd_handlers.recipes(self, args)
+    if not self.player then
         return false, "No player"
     end
 
     local filter = args.filter or args[1]
     local recipes = {}
 
-    for name, recipe in pairs(player.force.recipes) do
+    for name, recipe in pairs(self.player.force.recipes) do
         if recipe.enabled then
             if not filter or string.find(name, filter) then
                 table.insert(recipes, {
@@ -790,16 +784,15 @@ function cmd_handlers.recipes(args)
 end
 
 -- Get technologies: technologies [filter=string]
-function cmd_handlers.technologies(args)
-    local player = get_player()
-    if not player then
+function cmd_handlers.technologies(self, args)
+    if not self.player then
         return false, "No player"
     end
 
     local filter = args.filter or args[1]
     local techs = {}
 
-    for name, tech in pairs(player.force.technologies) do
+    for name, tech in pairs(self.player.force.technologies) do
         if not filter or string.find(name, filter) then
             table.insert(techs, {
                 name = name,
@@ -815,17 +808,16 @@ function cmd_handlers.technologies(args)
 end
 
 -- Get current research: current_research
-function cmd_handlers.current_research(args)
-    local player = get_player()
-    if not player then
+function cmd_handlers.current_research(self, args)
+    if not self.player then
         return false, "No player"
     end
 
-    local research = player.force.current_research
+    local research = self.player.force.current_research
     if research then
         return true, "Researching " .. research.name, {
             name = research.name,
-            progress = player.force.research_progress,
+            progress = self.player.force.research_progress,
             level = research.level
         }
     end
@@ -834,7 +826,7 @@ function cmd_handlers.current_research(args)
 end
 
 -- Chat/print message: chat message=text
-function cmd_handlers.chat(args)
+function cmd_handlers.chat(self, args)
     local message = args.message or args[1]
     if message then
         game.print("[Agent] " .. message)
@@ -844,7 +836,7 @@ function cmd_handlers.chat(args)
 end
 
 -- Run Lua code (admin only, for advanced automation): lua code=string
-function cmd_handlers.lua(args)
+function cmd_handlers.lua(self, args)
     local code = args.code or args[1]
     if not code then
         return false, "No code provided"
@@ -876,8 +868,7 @@ function cmd_handlers.lua(args)
     end
 end
 
--- Help: list all commands
-function cmd_handlers.help(args)
+function cmd_handlers.help(self, args)
     local cmd_list = {}
     for name, _ in pairs(cmd_handlers) do
         table.insert(cmd_list, name)
@@ -888,28 +879,63 @@ end
 
 -- Parse and execute a command line
 local function execute_command(line, cmd_id)
-    local cmd, arg_string = string.match(line, "^([%w_]+)%s*(.*)")
+    -- Optional player= prefix before the command name
+    -- Supports: /agent player=1 walk direction=north
+    -- Fallback:  /agent walk player=1 direction=north
+    local player_spec = nil
+    local remaining = line
+
+    local prefix_player, rest = string.match(line, "^player=(%S+)%s+(.*)")
+    if prefix_player then
+        player_spec = tonumber(prefix_player) or prefix_player
+        remaining = rest
+    end
+
+    local cmd, arg_string = string.match(remaining, "^([%w_]+)%s*(.*)")
 
     if not cmd then
-        add_response(cmd_id, "error", "Invalid command format")
+        add_response(cmd_id, "error", "Invalid command format", nil, nil)
         return
     end
 
     cmd = string.lower(cmd)
 
     if not cmd_handlers[cmd] then
-        add_response(cmd_id, "error", "Unknown command: " .. cmd)
+        add_response(cmd_id, "error", "Unknown command: " .. cmd, nil, nil)
         return
     end
 
     local args = parse_args(arg_string)
+
+    -- player= in args position is a fallback when not given as prefix
+    if player_spec == nil and args.player ~= nil then
+        player_spec = args.player
+    end
+
+    local player
+    if player_spec ~= nil then
+        player = game.get_player(player_spec)
+    else
+        player = game.get_player(1)
+    end
+
+    if not player then
+        add_response(cmd_id, "error",
+            "Player not found: " .. tostring(player_spec), nil, nil)
+        return
+    end
+
+    local player_index = player.index
+    local pstate = get_player_state(player_index)
+    local ctx = PlayerContext.new(player, pstate)
+
     local ok, err = pcall(function()
-        local success, message, data = cmd_handlers[cmd](args)
-        add_response(cmd_id, success and "ok" or "error", message, data)
+        local success, message, data = cmd_handlers[cmd](ctx, args)
+        add_response(cmd_id, success and "ok" or "error", message, data, player_index)
     end)
 
     if not ok then
-        add_response(cmd_id, "error", "Command failed: " .. tostring(err))
+        add_response(cmd_id, "error", "Command failed: " .. tostring(err), nil, player_index)
     end
 end
 
@@ -922,27 +948,34 @@ end
 
 -- Write game state to file
 local function write_game_state()
-    local player = get_player()
-    if not player then return end
+    local players_data = {}
 
-    local character = player.character
+    for player_index, pstate in pairs(agent_state.players) do
+        local player = game.get_player(player_index)
+        if player then
+            local character = player.character
+            players_data[tostring(player_index)] = {
+                name = player.name,
+                position = character and {
+                    x = math.floor(character.position.x * 100) / 100,
+                    y = math.floor(character.position.y * 100) / 100
+                } or nil,
+                health = character and character.health or 0,
+                max_health = character and get_field(character.prototype, "max_health", 0) or 0,
+                walking = pstate.walking_direction,
+                mining = pstate.mining_target ~= nil,
+                crafting_queue_size = get_crafting_queue_size(player),
+                research = player.force.current_research and {
+                    name = player.force.current_research.name,
+                    progress = player.force.research_progress
+                } or nil
+            }
+        end
+    end
+
     local state = {
         tick = game.tick,
-        player = {
-            position = character and {
-                x = math.floor(character.position.x * 100) / 100,
-                y = math.floor(character.position.y * 100) / 100
-            } or nil,
-            health = character and character.health or 0,
-            max_health = character and get_field(character.prototype, "max_health", 0) or 0,
-            walking = agent_state.walking_direction,
-            mining = agent_state.mining_target ~= nil
-        },
-        crafting_queue_size = get_crafting_queue_size(player),
-        research = player.force.current_research and {
-            name = player.force.current_research.name,
-            progress = player.force.research_progress
-        } or nil,
+        players = players_data,
         responses = agent_state.pending_responses
     }
 
@@ -963,7 +996,8 @@ local function write_responses()
 end
 
 script.on_init(function()
-    -- Initialize state
+    -- Seed player 1 state so on_tick and write_game_state always include it
+    get_player_state(1)
 end)
 
 script.on_load(function()
@@ -987,13 +1021,17 @@ end)
 script.on_event(defines.events.on_tick, function(event)
     agent_state.tick_counter = agent_state.tick_counter + 1
 
-    -- Maintain walking state
-    local player = get_player()
-    if player and player.character and agent_state.walking_direction then
-        player.walking_state = {
-            walking = true,
-            direction = DIRECTIONS[agent_state.walking_direction]
-        }
+    -- Maintain walking state for every player that has active state
+    for player_index, pstate in pairs(agent_state.players) do
+        if pstate.walking_direction then
+            local player = game.get_player(player_index)
+            if player and player.character then
+                player.walking_state = {
+                    walking = true,
+                    direction = DIRECTIONS[pstate.walking_direction]
+                }
+            end
+        end
     end
 
     -- Write state periodically (every 60 ticks = 1 second)
@@ -1004,39 +1042,49 @@ end)
 
 -- Handle mining completion
 script.on_event(defines.events.on_player_mined_entity, function(event)
-    if agent_state.mining_target then
-        agent_state.mining_target = nil
-        add_response(0, "event", "Mining complete", {entity = event.entity.name})
+    local pstate = get_player_state(event.player_index)
+    if pstate.mining_target then
+        pstate.mining_target = nil
+        add_response(0, "event", "Mining complete",
+            {entity = event.entity.name}, event.player_index)
     end
 end)
 
 -- Handle crafting completion
 script.on_event(defines.events.on_player_crafted_item, function(event)
-    add_response(0, "event", "Crafted item", {item = event.item_stack.name, count = event.item_stack.count})
+    add_response(0, "event", "Crafted item",
+        {item = event.item_stack.name, count = event.item_stack.count},
+        event.player_index)
 end)
 
 -- Handle research completion
 script.on_event(defines.events.on_research_finished, function(event)
-    add_response(0, "event", "Research complete", {technology = event.research.name})
+    add_response(0, "event", "Research complete", {technology = event.research.name}, nil)
     write_responses()
 end)
 
 -- Handle player death
 script.on_event(defines.events.on_player_died, function(event)
-    agent_state.walking_direction = nil
-    agent_state.mining_target = nil
-    add_response(0, "event", "Player died", {cause = event.cause and event.cause.name or "unknown"})
+    local pstate = get_player_state(event.player_index)
+    pstate.walking_direction = nil
+    pstate.mining_target = nil
+    add_response(0, "event", "Player died",
+        {cause = event.cause and event.cause.name or "unknown"},
+        event.player_index)
     write_responses()
 end)
 
 -- Handle entity damage (for combat awareness)
 script.on_event(defines.events.on_entity_damaged, function(event)
-    local player = get_player()
-    if player and player.character and event.entity == player.character then
-        add_response(0, "event", "Player damaged", {
-            damage = event.final_damage_amount,
-            source = event.cause and event.cause.name or "unknown",
-            health = player.character.health
-        })
+    if event.entity.type ~= "character" then return end
+    for _, player in pairs(game.players) do
+        if player.character and event.entity == player.character then
+            add_response(0, "event", "Player damaged", {
+                damage = event.final_damage_amount,
+                source = event.cause and event.cause.name or "unknown",
+                health = player.character.health
+            }, player.index)
+            break
+        end
     end
 end)

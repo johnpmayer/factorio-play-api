@@ -201,6 +201,8 @@ function mocks.create_player(opts)
     local force = mocks.create_force()
 
     local player = {
+        index = opts.index or 1,
+        name = opts.name or "Player",
         position = opts.position or {x = 0, y = 0},
         walking_state = {walking = false, direction = 0},
         mining_state = {mining = false},
@@ -256,10 +258,20 @@ function mocks.setup()
     -- Game object - note: Factorio uses game.get_player(id) not game:get_player(id)
     game = {
         tick = 1000,
-        _player = player,
+        _players = {[1] = player},
         get_player = function(id)
-            return game._player
+            -- Support lookup by integer index or string name
+            if type(id) == "number" then
+                return game._players[id]
+            elseif type(id) == "string" then
+                for _, p in pairs(game._players) do
+                    if p.name == id then return p end
+                end
+                return nil
+            end
+            return game._players[1]
         end,
+        players = {[1] = player},
         print = function(msg)
             table.insert(mocks._state.messages, msg)
         end
@@ -316,6 +328,14 @@ function mocks.setup()
             if cmd then
                 cmd.handler({parameter = parameter})
             end
+        end,
+        add_player = function(opts)
+            opts = opts or {}
+            opts.index = opts.index or 2
+            local p2 = mocks.create_player(opts)
+            game._players[opts.index] = p2
+            game.players[opts.index] = p2
+            return p2
         end
     }
 end
